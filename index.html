@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Edza AI Voice Client</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #1e1e1e;
+            color: #d4d4d4;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+        .container {
+            width: 100%;
+            max-width: 500px;
+            background-color: #252526;
+            padding: 2rem;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+        }
+        h1, h2 {
+            text-align: center;
+            color: #cccccc;
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        form {
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+        input {
+            padding: 10px;
+            border-radius: 4px;
+            border: 1px solid #3c3c3c;
+            background-color: #333;
+            color: #ccc;
+            font-size: 16px;
+        }
+        button {
+            padding: 12px;
+            border-radius: 4px;
+            border: none;
+            background-color: #0e639c;
+            color: white;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+        button:hover {
+            background-color: #1177bb;
+        }
+        button:disabled {
+            background-color: #555;
+            cursor: not-allowed;
+        }
+        #call-section {
+            text-align: center;
+        }
+        .hidden {
+            display: none;
+        }
+        #status-container {
+            margin-top: 20px;
+            background-color: #333;
+            padding: 15px;
+            border-radius: 4px;
+            height: 150px;
+            overflow-y: auto;
+            border: 1px solid #444;
+        }
+        .status-message {
+            padding: 5px;
+            border-bottom: 1px solid #4a4a4a;
+            font-size: 14px;
+        }
+        .status-message.success { color: #4CAF50; }
+        .status-message.error { color: #F44336; }
+        .status-message.info { color: #2196F3; }
+        .status-message.transcript { color: #e0e0e0; font-style: italic;}
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>Edza AI Voice Client</h1>
+
+        <div id="login-section">
+            <h2>Login</h2>
+            <form id="login-form">
+                <input type="text" id="username" placeholder="Username" required>
+                <input type="password" id="password" placeholder="Password" required>
+                <button type="submit">Login</button>
+            </form>
+        </div>
+
+        <div id="call-section" class="hidden">
+            <h2>Call Controls</h2>
+            <button id="start-call-btn">Start Call</button>
+            <button id="stop-call-btn" disabled>Stop Call</button>
+        </div>
+
+        <div id="status-container">
+            <h2>Status Log</h2>
+            <div id="status-messages"></div>
+        </div>
+    </div>
+
+    <script>
+        // DOM Elements
+        const loginSection = document.getElementById('login-section');
+        const callSection = document.getElementById('call-section');
+        const loginForm = document.getElementById('login-form');
+        const startCallBtn = document.getElementById('start-call-btn');
+        const stopCallBtn = document.getElementById('stop-call-btn');
+        const statusMessages = document.getElementById('status-messages');
+
+        // State variables
+        let socket = null;
+        let audioContext = null;
+        let processor = null;
+        let mediaStream = null;
+        let isCallActive = false;
+
+        // --- Helper Function to Log Status to the UI ---
+        function logStatus(message, type = 'info') {
+            const now = new Date().toLocaleTimeString();
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `status-message ${type}`;
+            messageDiv.innerHTML = `<strong>[${now}]</strong> ${message}`;
+            statusMessages.prepend(messageDiv);
+        }
+
+        // --- 1. Login Logic ---
+        loginForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const username = document.getElementById('username').value;
+            const password = document.getElementById('password').value;
+
+            logStatus('Attempting to log in...');
+            
+            const formData = new FormData();
+            formData.append('username', username);
+            formData.append('password', password);
+
+            try {
+                const response = await fetch('http://localhost:8000/login', {
+                    method: 'POST',
+                    credentials: 'include', // <-- THIS IS THE FIX
+                    body: formData,
+                });
+
+                if (response.ok) {
+                    logStatus(`Login successful as ${username}!`, 'success');
+                    loginSection.classList.add('hidden');
+                    callSection.classList.remove('hidden');
+                } else {
+                    const error = await response.json();
+                    logStatus(`Login failed: ${error.message}`, 'error');
+                }
+            } catch (error) {
+                logStatus('Network error during login. Is the server running?', 'error');
+            }
+        });
+
+        // --- 2. Call Logic ---
+        startCallBtn.addEventListener('click', () => {
+            if (isCallActive) return;
+            isCallActive = true;
+
+            logStatus('Starting call...', 'info');
+            startCallBtn.disabled = true;
+            stopCallBtn.disabled = false;
+
+            // Use ws for http, wss for https
+            socket = new WebSocket('ws://localhost:8000/ws-ai');
+
+            socket.onopen = () => {
+                logStatus('WebSocket connection established.', 'success');
+                // Tell the server we are ready to start the call
+                socket.send(JSON.stringify({ type: 'start_call' }));
+                startMicrophone();
+            };
+
+            socket.onmessage = async (event) => {
+                if (event.data instanceof Blob) {
+                    // This is binary audio data from the AI
+                    playAudio(event.data);
+                } else {
+                    // This is a JSON message (like transcripts)
+                    const message = JSON.parse(event.data);
+                    if (message.type === 'user_transcript') {
+                        logStatus(`You said: "${message.text}"`, 'transcript');
+                    } else if (message.type === 'gemini_chunk') {
+                         logStatus(`AI: ${message.text}`, 'info');
+                    }
+                }
+            };
+
+            socket.onclose = () => {
+                logStatus('WebSocket connection closed.', 'info');
+                handleCallEnd();
+            };
+
+            socket.onerror = (error) => {
+                logStatus('WebSocket error. See console for details.', 'error');
+                console.error('WebSocket Error:', error);
+                handleCallEnd();
+            };
+        });
+
+        stopCallBtn.addEventListener('click', () => {
+            logStatus('Stopping call manually...', 'info');
+            handleCallEnd();
+        });
+
+        // --- 3. Microphone and Audio Processing ---
+        async function startMicrophone() {
+            logStatus('Requesting microphone permission...');
+            try {
+                mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                logStatus('Microphone access granted.', 'success');
+
+                audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 16000 // Match backend's expected sample rate
+                });
+
+                const source = audioContext.createMediaStreamSource(mediaStream);
+                const bufferSize = 4096;
+                processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
+
+                processor.onaudioprocess = (e) => {
+                    if (!isCallActive || !socket || socket.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    // The raw audio data
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    // The backend expects 16-bit PCM, so we need to convert it
+                    const pcmData = new Int16Array(inputData.length);
+                    for (let i = 0; i < inputData.length; i++) {
+                        let s = Math.max(-1, Math.min(1, inputData[i]));
+                        pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                    }
+                    // Send the raw binary data over the WebSocket
+                    socket.send(pcmData.buffer);
+                };
+
+                source.connect(processor);
+                processor.connect(audioContext.destination);
+
+            } catch (err) {
+                logStatus('Microphone access denied or error.', 'error');
+                console.error("Microphone error:", err);
+                handleCallEnd();
+            }
+        }
+
+        function playAudio(audioBlob) {
+            // A simple way to play a blob of audio is to create a URL for it
+            const url = URL.createObjectURL(audioBlob);
+            const audio = new Audio(url);
+            audio.play();
+            // Clean up the URL object after it has finished playing
+            audio.onended = () => {
+                URL.revokeObjectURL(url);
+            };
+        }
+
+        function handleCallEnd() {
+            if (!isCallActive) return;
+            isCallActive = false;
+            
+            if (socket) {
+                socket.close();
+                socket = null;
+            }
+
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+                mediaStream = null;
+            }
+
+            if (processor) {
+                processor.disconnect();
+                processor = null;
+            }
+
+            if (audioContext) {
+                audioContext.close();
+                audioContext = null;
+            }
+
+            // Reset UI
+            startCallBtn.disabled = false;
+            stopCallBtn.disabled = true;
+            logStatus('Call ended. Ready for a new call.', 'success');
+        }
+
+    </script>
+</body>
+</html>
